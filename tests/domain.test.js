@@ -2,9 +2,25 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   validateTask, reminderState, completeTask, purgeCanceled, cancelExpiry, sortedTasks, reorderTasks,
-  collectWeeklyMisses, acknowledgeWeeklyMisses, canAnnounceWeeklyMisses,
+  collectWeeklyMisses, acknowledgeWeeklyMisses, canAnnounceWeeklyMisses, transferWaitingTask,
 } = require('../src/domain');
 const local = value => new Date(value);
+test('等待事项转为本人推进时保留第二个重复钟点及去重标记', () => {
+  const zone = 'America/Los_Angeles';
+  const now = new Date('2026-11-01T10:00:00Z');
+  const waiting = validateTask({ title: '回拨样例', category: 'waiting', priority: 1,
+    reminderMode: 'relative', followUpAt: '2026-11-01T02:30', leadMinutes: 60 }, null, now, zone);
+  const original = reminderState(waiting, now, zone);
+  waiting.notifiedKey = original.key;
+  const converted = transferWaitingTask({ ...waiting, dueAt: null, followUpAt: null }, waiting, now, zone);
+  const result = reminderState(converted, now, zone);
+  assert.equal(new Date(result.at).toISOString(), '2026-11-01T09:30:00.000Z');
+  assert.equal(result.key, converted.notifiedKey);
+  const edited = validateTask({ ...converted, reminderAt: '2026-11-01T01:30' }, converted, now, zone);
+  assert.equal(reminderState(edited, now, zone).at, original.at);
+  const rescheduled = validateTask({ ...converted, reminderAt: '2026-11-01T02:00' }, converted, now, zone);
+  assert.equal(rescheduled.reminderFold, undefined);
+});
 const make = (patch = {}) => validateTask({ title: '测试事项', category: 'action', priority: 1, reminderMode: 'relative', dueAt: local('2026-11-09T18:00:00').toISOString(), leadMinutes: 60, ...patch }, null, local('2026-11-09T09:00:00'));
 
 test('提前提醒精确触发，并持续到闭环，查看或已通知不会关闭提醒', () => {

@@ -2,11 +2,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const os = require('node:os');
 const { Backgrounds } = require('../src/backgrounds');
+const { createTempDirectory } = require('./temp-directory');
 function setup(t) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcue-background-test-'));
-  t.after(() => { assert.equal(path.dirname(root).toLowerCase(), path.resolve(os.tmpdir()).toLowerCase()); fs.rmSync(root, { recursive: true, force: true }); });
+  const root = createTempDirectory(t, 'deskcue-background-test-');
   const store = new Backgrounds(root);
   const files = [0, 1, 2, 3].map(index => {
     const file = path.join(root, `source-${index}.png`);

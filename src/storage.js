@@ -37,6 +37,9 @@ function parseState(raw) {
     for (const key of ['createdAt', 'updatedAt']) if (!Number.isFinite(Date.parse(task[key]))) throw new Error('记录时间无效');
     if (task.status === 'canceled' && !Number.isFinite(Date.parse(task.canceledAt))) throw new Error('取消时间无效');
     if (state.version === 2 && calendarFields.some(field => task[field] != null && !wallValue(task[field]))) throw new Error('事项日期时刻无效');
+    if (task.reminderFold !== undefined &&
+        (!Number.isSafeInteger(task.reminderFold) || task.reminderFold <= 0 || task.reminderFold > 86400000 ||
+         task.category !== 'action' || task.reminderMode !== 'absolute')) throw new Error('提醒时刻偏移无效');
     if (task.completionDates !== undefined && (!Array.isArray(task.completionDates) || !task.completionDates.every(validDate))) throw new Error('完成日期无效');
     if (task.recentNotifiedKeys !== undefined && (!Array.isArray(task.recentNotifiedKeys) || !task.recentNotifiedKeys.every(key => typeof key === 'string'))) throw new Error('通知记录无效');
     if ((isWeekly(task) && !validDate(task.weeklySince)) || (task.weeklyDone && !validDate(task.weeklyDone))) throw new Error('每周计划记录无效');
@@ -57,6 +60,11 @@ function parseState(raw) {
     if (validateTimeZone(state.settings.effectiveTimeZone) === 'system') throw new Error('事项时区无效');
   }
   if (!['normal', 'top', 'desktop'].includes(state.settings.mode)) state.settings.mode = 'normal';
+  if (state.settings.backgroundGarbage !== undefined &&
+      (!Array.isArray(state.settings.backgroundGarbage) ||
+       state.settings.backgroundGarbage.some(file => typeof file !== 'string' || !/^[0-9a-f]{64}\.(png|jpg|webp)$/.test(file)))) {
+    throw new Error('待清理背景图片记录无效');
+  }
   if (state.settings.backgrounds !== undefined) {
     if (!Array.isArray(state.settings.backgrounds) || state.settings.backgrounds.length > 3) throw new Error('自定义图片最多三张');
     const images = new Set();
@@ -79,20 +87,29 @@ class Storage {
     this.recovered = false;
   }
   load() {
-    if (!fs.existsSync(this.file)) return configureTimeZone({ version: 2, tasks: [], settings: { mode: 'normal', compact: false } }, DEFAULT_ZONE, new Date());
     try { return migrateState(parseState(fs.readFileSync(this.file, 'utf8'))); }
     catch (error) {
-      for (const name of this.backupNames().reverse()) {
-        try {
-          const state = migrateState(parseState(fs.readFileSync(path.join(this.backups, name), 'utf8')));
-          fs.copyFileSync(this.file, `${this.file}.corrupt-${Date.now()}`);
-          state.tasks = purgeCanceled(state.tasks, new Date(), state.settings.effectiveTimeZone);
-          this.save(state);
-          this.recovered = true;
-          return state;
-        } catch (backupError) { if (backupError.code && backupError.code !== 'ENOENT') throw backupError; }
+      const missing = error.code === 'ENOENT';
+      if (error.code && !missing) throw error;
+      const backups = this.backupNames();
+      if (missing && !backups.length) {
+        return configureTimeZone({ version: 2, tasks: [], settings: { mode: 'normal', compact: false } }, DEFAULT_ZONE, new Date());
       }
-      throw new Error(`数据无法读取，且没有可用备份。原文件已保留：${this.file}。${error.message}`);
+      for (const name of backups.reverse()) {
+        let state;
+        try {
+          state = migrateState(parseState(fs.readFileSync(path.join(this.backups, name), 'utf8')));
+        } catch (backupError) {
+          if (backupError.code && backupError.code !== 'ENOENT') throw backupError;
+          continue;
+        }
+        if (!missing) fs.copyFileSync(this.file, `${this.file}.corrupt-${Date.now()}`);
+        const saved = this.save(state);
+        this.recovered = true;
+        this.recoveredMissing = missing;
+        return saved;
+      }
+      throw new Error(`数据无法读取，且没有可用备份：${this.file}。${error.message}`);
     }
   }
   backupNames() { return fs.readdirSync(this.backups).filter(name => /^\d{4}-\d{2}-\d{2}\.json$/.test(name)).sort(); }

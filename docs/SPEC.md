@@ -33,11 +33,22 @@
 
 ## 技术栈与目录
 
-Electron 31.7.7（上游锁定版本），CommonJS、原生 HTML/CSS/JavaScript；不引入运行时第三方依赖。src/domain.js 为纯业务逻辑，src/storage.js 负责存储，main.js 负责窗口与提醒，preload.js 为受限桥接，src/app.* 为界面，tests/ 为逻辑与存储测试。
+Electron 44.11.6、CommonJS 和原生 HTML/CSS/JavaScript。src/domain.js 为纯业务逻辑，src/storage.js 负责存储，main.js 负责窗口与提醒，preload.js 为受限桥接，src/app.* 为界面，tests/ 为逻辑与存储测试。
 
 ## 命令
 
-安装：npm ci；开发：npm start；检查：npm run check；测试：npm test；Windows便携EXE：npm run dist。
+先执行 `npm ci` 和 `npm run electron:install`。用 `npm start` 启动开发版，执行 `npm run check` 和 `npm test` 验证，执行 `npm run dist` 和 `npm run bundle` 生成 Windows 便携包。
+
+## 0.3.3 修复验收
+
+- 主文件缺失或背景待清理列表损坏时，从有效备份恢复。原有备份均无法读取时保留其内容并报错。备份错误在下一次成功写备份后清除。
+- 从编辑器和菜单转换等待事项时保留原提醒时刻，覆盖夏令时回拨的第二个重复钟点。收到系统通知展示确认后写入去重记录，失败至少间隔一分钟再试。
+- 显示模式失败时回到普通窗口并说明原因。主文件写入失败时恢复显示模式，收起高度在写入成功后调整。
+- 用 2×2 WebP 验证 Chromium 解码和本地背景地址。迁移备份目录匹配 Git 忽略规则。用隔离数据验证 Windows 便携包，核对 EXE、ZIP 目录及校验值。
+
+## 0.3.4 桌面窗口边缘
+
+- 挂载到 Explorer 后，桌面窗口的内容贴齐窗口外沿，避免系统缩放边框形成黑条。拖动面板边缘或角落仍可调整大小。切回普通窗口或悬浮置顶后，窗口恢复挂载前的系统缩放样式。
 
 ## 代码约定与边界
 

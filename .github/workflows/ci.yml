@@ -15,6 +15,7 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - run: npm run electron:install
       - run: npm run check
       - run: npm test
       - run: npm run dist

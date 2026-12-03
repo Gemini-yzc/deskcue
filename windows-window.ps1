@@ -5,6 +5,7 @@ param(
 )
 
 $sourcePath = Join-Path $PSScriptRoot "windows-window.cs"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 if (-not ("WindowApi" -as [type])) {
     try {
         Add-Type -Path $sourcePath -ErrorAction Stop

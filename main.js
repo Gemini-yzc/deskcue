@@ -1,20 +1,22 @@
-const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, Notification, dialog, shell, screen, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, nativeImage, Notification, dialog, shell, screen, powerMonitor, protocol, net } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
+const { pathToFileURL } = require('node:url');
 const { createAutoStart } = require('./src/auto-start');
 const { Storage, configureTimeZone } = require('./src/storage');
 const {
   validateTask, reminderState, purgeCanceled, sortedTasks, completeTask, dateKey, reorderTasks,
-  isWeekly, weeklyToday, collectWeeklyMisses, canAnnounceWeeklyMisses, acknowledgeWeeklyMisses, occurrenceDay, occurrenceDone,
+  isWeekly, weeklyToday, collectWeeklyMisses, canAnnounceWeeklyMisses, acknowledgeWeeklyMisses, occurrenceDay, occurrenceDone, transferWaitingTask,
 } = require('./src/domain');
-const { FOLLOW_SYSTEM, systemTimeZone, validateTimeZone, moveDay, wallInstant, taskInstant, wallTime } = require('./src/time-zone');
+const { FOLLOW_SYSTEM, systemTimeZone, validateTimeZone, moveDay, wallInstant, taskInstant } = require('./src/time-zone');
 const { Backgrounds } = require('./src/backgrounds');
 const themes = require('./src/appearance');
 
 app.setName('DeskCue');
 app.setAppUserModelId('org.deskcue.desktop');
+protocol.registerSchemesAsPrivileged([{ scheme: 'deskcue-background', privileges: { standard: true, secure: true } }]);
 const dataArgument = process.argv.find(value => value.startsWith('--data-dir='));
 const portableExecutable = process.env.PORTABLE_EXECUTABLE_FILE;
 const baseDirectory = app.isPackaged ? process.env.PORTABLE_EXECUTABLE_DIR || path.dirname(app.getPath('exe')) : __dirname;
@@ -34,10 +36,30 @@ let modeQueue = Promise.resolve();
 let commandQueue = Promise.resolve();
 let maintenanceDay = '';
 let backgrounds;
-let selectedImageCache = null;
 let systemZoneProbe;
+let activeNotification;
+let retryNotificationsAfter = 0;
+let desktopResize;
+let desktopInsets;
 const thumbnails = new Map();
 const iconPath = path.join(__dirname, 'build', 'icon.ico');
+
+function backgroundUrl(image) { return `deskcue-background://image/${image.file}`; }
+function serveBackground(request) {
+  const image = state?.settings.backgrounds?.find(item => backgroundUrl(item) === request.url);
+  if (request.method !== 'GET' || !image) return new Response(null, { status: 404 });
+  return net.fetch(pathToFileURL(backgrounds.filePath(image.file)).href, { bypassCustomProtocolHandlers: true });
+}
+
+async function decodeBackground(bytes, extension) {
+  if (extension !== 'webp') return !nativeImage.createFromBuffer(bytes).isEmpty();
+  const url = JSON.stringify(`data:image/webp;base64,${bytes.toString('base64')}`);
+  return window.webContents.executeJavaScript(`(() => {
+    const image = new Image();
+    image.src = ${url};
+    return image.decode().then(() => image.naturalWidth > 0, () => false);
+  })()`);
+}
 
 function snapshot() {
   const now = new Date();
@@ -47,19 +69,12 @@ function snapshot() {
     try {
       const file = backgrounds.filePath(image.file);
       if (!fs.existsSync(file)) return { ...image, thumbnail: '', missing: true };
+      if (image.file.endsWith('.webp')) return { ...image, thumbnail: backgroundUrl(image) };
       if (!thumbnails.has(image.id)) thumbnails.set(image.id, nativeImage.createFromPath(file).resize({ width: 100, height: 60, quality: 'good' }).toDataURL());
       return { ...image, thumbnail: thumbnails.get(image.id) };
     } catch { return { ...image, thumbnail: '', missing: true }; }
   });
-  let backgroundImage = '';
   const selected = images.find(image => image.id === state.settings.backgroundId && !image.missing);
-  if (selected) {
-    if (selectedImageCache?.id !== selected.id) {
-      const type = selected.file.endsWith('.jpg') ? 'jpeg' : selected.file.split('.').pop();
-      selectedImageCache = { id: selected.id, data: `data:image/${type};base64,${fs.readFileSync(backgrounds.filePath(selected.file)).toString('base64')}` };
-    }
-    backgroundImage = selectedImageCache.data;
-  } else selectedImageCache = null;
   for (const id of thumbnails.keys()) if (!images.some(image => image.id === id)) thumbnails.delete(id);
   const tasks = sortedTasks(state.tasks, zone).map(task => ({
     ...task, reminding: reminderState(task, now, zone).active, weeklyToday: weeklyToday(task, now, zone),
@@ -67,7 +82,7 @@ function snapshot() {
     occurrenceDone: task.category === 'daily' && occurrenceDone(task, occurrenceDay(task, now, zone)),
     overdue: task.status === 'active' && !!task.dueAt && now.getTime() > taskInstant(task.dueAt, zone),
   }));
-  return { ...state, tasks, images, backgroundImage, dataDirectory, today,
+  return { ...state, tasks, images, backgroundImage: selected ? backgroundUrl(selected) : '', dataDirectory, today,
     yesterday: moveDay(today, -1), backupWarning: store.backupError || '' };
 }
 function broadcast() {
@@ -171,6 +186,52 @@ async function refreshReminders() {
 function hasWeeklyMissAlert(task, now, zone) {
   return Boolean(task.weeklyMisses?.some(miss => !miss.acknowledged)) && canAnnounceWeeklyMisses(task, now, zone);
 }
+function sendReminders(deliveries) {
+  if (!deliveries.size || activeNotification || Date.now() < retryNotificationsAfter || !Notification.isSupported()) return;
+  const lines = [...deliveries.values()].flatMap(({ title, key, dates }) => [
+    ...(dates.length ? [`${title} · ${dates.length} 次未完成`] : []),
+    ...(key ? [title] : []),
+  ]);
+  const notification = new Notification({
+    title: `DeskCue · ${deliveries.size} 项事项提醒`,
+    body: [...lines.slice(0, 3).map(line => line.slice(0, 150)), ...(lines.length > 3 ? ['其余提醒请在 DeskCue 查看'] : [])].join('\n'),
+    silent: true, icon: iconPath,
+  });
+  activeNotification = notification;
+  const timeout = setTimeout(() => failed('系统没有确认通知状态'), 15000);
+  function failed(error) {
+    if (activeNotification !== notification) return;
+    clearTimeout(timeout);
+    activeNotification = null;
+    retryNotificationsAfter = Date.now() + 60000;
+    console.error('系统通知未送达', error);
+  }
+  notification.on('click', showWindow);
+  notification.once('failed', (_, error) => failed(error));
+  notification.once('show', () => {
+    if (activeNotification !== notification) return;
+    clearTimeout(timeout);
+    const now = new Date();
+    const zone = state.settings.effectiveTimeZone;
+    const tasks = state.tasks.map(task => {
+      const delivery = deliveries.get(task.id);
+      if (!delivery) return task;
+      const reminder = reminderState(task, now, zone);
+      const mark = delivery.key && reminder.active && reminder.key === delivery.key;
+      const dates = new Set(delivery.dates);
+      return {
+        ...task,
+        ...(mark && { notifiedKey: delivery.key }),
+        ...(mark && task.category === 'daily' && task.notifiedKey && task.notifiedKey !== delivery.key &&
+          { recentNotifiedKeys: [...new Set([...(task.recentNotifiedKeys || []), task.notifiedKey])].slice(-3) }),
+        ...(dates.size && { weeklyMisses: task.weeklyMisses?.map(miss => dates.has(miss.date) ? { ...miss, notified: true } : miss) }),
+      };
+    });
+    try { commit({ ...state, tasks }, now); activeNotification = null; }
+    catch (error) { failed(error.message); report(error); }
+  });
+  try { notification.show(); } catch (error) { failed(error.message); }
+}
 function checkReminders() {
   clearTimeout(reminderTimer);
   if (!state || quitting) return;
@@ -179,8 +240,7 @@ function checkReminders() {
   const today = dateKey(now, zone);
   const midnight = wallInstant(`${moveDay(today, 1)}T00:00`, zone);
   let nextAt = Math.min(now.getTime() + 60000, midnight);
-  const due = [];
-  const missed = [];
+  const deliveries = new Map();
   const updated = state.tasks.map(previous => {
     const task = collectWeeklyMisses(previous, now, zone);
     const reminder = reminderState(task, now, zone);
@@ -188,17 +248,9 @@ function checkReminders() {
     const remind = reminder.active && task.notifiedKey !== reminder.key && !task.recentNotifiedKeys?.includes(reminder.key);
     const misses = task.weeklyMisses && canAnnounceWeeklyMisses(task, now, zone) ?
       task.weeklyMisses.filter(miss => !miss.acknowledged && !miss.notified) : [];
-    if (!remind && !misses.length) return task;
-    if (remind) due.push(task.title);
-    if (misses.length) missed.push(`${task.title} · ${misses.length} 次未完成`);
-    return {
-      ...task,
-      notifiedKey: remind ? reminder.key : task.notifiedKey,
-      ...(remind && task.category === 'daily' && task.notifiedKey &&
-        { recentNotifiedKeys: [...new Set([...(task.recentNotifiedKeys || []), task.notifiedKey])].slice(-3) }),
-      ...(misses.length && { weeklyMisses: task.weeklyMisses.map(miss =>
-        miss.acknowledged ? miss : { ...miss, notified: true }) }),
-    };
+    if (remind || misses.length) deliveries.set(task.id, { title: task.title,
+      key: remind ? reminder.key : '', dates: misses.map(miss => miss.date) });
+    return task;
   });
   const clean = purgeCanceled(updated, now, zone);
   let saved = true;
@@ -206,17 +258,19 @@ function checkReminders() {
     try { commit({ ...state, tasks: clean }, now); maintenanceDay = today; }
     catch (error) { saved = false; report(error); }
   }
-  if (saved && (due.length || missed.length) && Notification.isSupported()) {
-    const notification = new Notification({ title: missed.length ? 'DeskCue · 有每周事项未完成' : 'DeskCue · 事项提醒',
-      body: [...missed, ...due].slice(0, 3).join('\n').slice(0, 500), silent: true, icon: iconPath });
-    notification.on('click', showWindow);
-    notification.on('failed', (_, error) => console.error('系统通知未送达：', error));
-    notification.show();
-  }
+  if (saved) sendReminders(deliveries);
   const count = state.tasks.filter(task => reminderState(task, now, zone).active || hasWeeklyMissAlert(task, now, zone)).length;
   setTrayAlert(count);
   broadcast();
   reminderTimer = setTimeout(refreshReminders, Math.max(1000, nextAt - Date.now()));
+}
+function updateDesktopShape() {
+  if (!desktopInsets || !window || window.isDestroyed()) return;
+  const bounds = window.getContentBounds();
+  const { x, y } = desktopInsets;
+  // At high DPI the integer DIP rectangle can round out by a physical pixel.
+  const trim = screen.getDisplayMatching(bounds).scaleFactor > 1 ? 1 : 0;
+  window.setShape([{ x, y, width: Math.max(1, bounds.width - trim), height: Math.max(1, bounds.height - trim) }]);
 }
 function applyMode(mode) {
   modeQueue = modeQueue.catch(() => {}).then(() => new Promise((resolve, reject) => {
@@ -231,8 +285,18 @@ function applyMode(mode) {
         if (error) return reject(new Error(`切换显示模式失败：${stderr || error.message}`));
         if (!window.isDestroyed()) {
           window.setSkipTaskbar(mode === 'desktop');
-          if (mode !== 'desktop') window.setAlwaysOnTop(mode === 'top', 'floating');
-          else window.blur();
+          if (mode !== 'desktop') {
+            if (desktopInsets) window.setShape([]);
+            desktopInsets = null;
+            window.setAlwaysOnTop(mode === 'top', 'floating');
+          } else {
+            const match = /^(\d+),(\d+),(\d+)$/m.exec(stdout.trim());
+            if (!match || Number(match[3]) <= 0) return reject(new Error('无法读取桌面窗口的边框尺寸'));
+            const [, x, y, dpi] = match.map(Number);
+            desktopInsets = { x: Math.ceil(x * 96 / dpi), y: Math.ceil(y * 96 / dpi) };
+            try { updateDesktopShape(); } catch (error) { return reject(error); }
+            window.blur();
+          }
         }
         resolve();
       });
@@ -242,7 +306,34 @@ function applyMode(mode) {
 function assertSender(event) {
   if (!window || event.sender !== window.webContents || !event.senderFrame || event.senderFrame.url !== window.webContents.getURL()) throw new Error('无效调用来源');
 }
+function resizeDesktop(event, input) {
+  assertSender(event);
+  if (state.settings.mode !== 'desktop' || input?.phase === 'end') {
+    desktopResize = null;
+    return;
+  }
+  const { phase, edge, x, y } = input || {};
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+  if (phase === 'start') {
+    if (/^(n|s|e|w|ne|nw|se|sw)$/.test(edge)) desktopResize = { edge, x, y, bounds: window.getBounds() };
+    return;
+  }
+  if (phase !== 'move' || !desktopResize) return;
+  const { edge: direction, bounds } = desktopResize;
+  const dx = Math.round(x - desktopResize.x);
+  const dy = Math.round(y - desktopResize.y);
+  const [minWidth, minHeight] = window.getMinimumSize();
+  const west = direction.includes('w');
+  const north = direction.includes('n');
+  const width = Math.max(minWidth, bounds.width + (west ? -dx : direction.includes('e') ? dx : 0));
+  const height = Math.max(minHeight, bounds.height + (north ? -dy : direction.includes('s') ? dy : 0));
+  window.setBounds({ x: bounds.x + (west ? bounds.width - width : 0),
+    y: bounds.y + (north ? bounds.height - height : 0), width, height });
+}
 function installHandlers() {
+  ipcMain.on('deskcue:resize-desktop', (event, input) => {
+    try { resizeDesktop(event, input); } catch (error) { report(error); }
+  });
   ipcMain.handle('deskcue:read', event => { assertSender(event); return snapshot(); });
   ipcMain.handle('deskcue:command', (event, command) => {
     const execute = async () => {
@@ -268,7 +359,8 @@ function installHandlers() {
           const previous = command.id ? task : null;
           if (command.id) requireTask();
           if (previous && previous.status !== 'active') throw new Error('请先恢复事项再编辑');
-          const saved = validateTask(command.task, previous, now, zone);
+          const saved = previous?.category === 'waiting' && command.task?.category === 'action' ?
+            transferWaitingTask(command.task, previous, now, zone) : validateTask(command.task, previous, now, zone);
           if (previous && (previous.priority !== saved.priority || previous.category !== saved.category || previous.dueAt !== saved.dueAt || previous.endDate !== saved.endDate)) {
             for (const item of next.tasks) if ((item.category === previous.category && item.priority === previous.priority) || (item.category === saved.category && item.priority === saved.priority)) item.manualOrder = null;
             saved.manualOrder = null;
@@ -304,10 +396,7 @@ function installHandlers() {
           requireTask();
           if (task.category !== 'waiting' || task.status !== 'active') throw new Error('仅可转移正在等待的事项');
           for (const item of next.tasks) if (item.priority === task.priority && ['waiting', 'action'].includes(item.category)) item.manualOrder = null;
-          const reminder = reminderState(task, now, zone);
-          if (reminder.at !== null) { task.reminderMode = 'absolute'; task.reminderAt = wallTime(reminder.at, zone); }
-          task.category = 'action';
-          if (task.notifiedKey === reminder.key) task.notifiedKey = reminderState(task, now, zone).key;
+          Object.assign(task, transferWaitingTask(task, task, now, zone));
           break;
         }
         case 'priority':
@@ -325,7 +414,7 @@ function installHandlers() {
           const selection = await dialog.showOpenDialog(window, { title: '选择自定义背景（最多三张）', properties: ['openFile'], filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }] });
           if (selection.canceled || !selection.filePaths[0]) return { ok: true, state: snapshot() };
           await backgrounds.importFile(selection.filePaths[0], state.settings, {
-            decode: bytes => !nativeImage.createFromBuffer(bytes).isEmpty(),
+            decode: decodeBackground,
             confirmEviction: async oldest => {
               const result = await dialog.showMessageBox(window, { type: 'warning', title: '自定义背景已满三张', message: '添加新图片将删除最早导入的背景', detail: `将删除 data/backgrounds 中“${oldest.name}”的副本。原始图片不会删除。`, buttons: ['删除最早图片并添加', '取消'], defaultId: 1, cancelId: 1 });
               return result.response === 0;
@@ -348,16 +437,33 @@ function installHandlers() {
           if (typeof command.compact === 'boolean') {
             if (command.compact && !state.settings.compact) next.settings.expandedHeight = window.getSize()[1];
             next.settings.compact = command.compact;
-            window.setSize(window.getSize()[0], command.compact ? 190 : Math.max(420, next.settings.expandedHeight || 760));
           }
           if (command.mode !== undefined) {
             if (!['normal', 'top', 'desktop'].includes(command.mode)) throw new Error('显示模式无效');
-            await applyMode(command.mode);
+            const previousMode = state.settings.mode;
+            desktopResize = null;
+            try { await applyMode(command.mode); }
+            catch (error) {
+              try { await applyMode('normal'); commit({ ...state, settings: { ...state.settings, mode: 'normal' } }); }
+              catch (fallbackError) { report(fallbackError); }
+              throw error;
+            }
             next.tasks = state.tasks;
-            next.settings.effectiveTimeZone = state.settings.effectiveTimeZone;
+            Object.assign(next.settings, { bounds: state.settings.bounds, effectiveTimeZone: state.settings.effectiveTimeZone });
             next.settings.mode = command.mode;
+            try { commit(next, new Date()); }
+            catch (error) {
+              try { await applyMode(previousMode); } catch (rollbackError) { report(rollbackError); }
+              throw error;
+            }
+          } else {
+            commit(next, now);
           }
-          break;
+          if (typeof command.compact === 'boolean') {
+            window.setSize(window.getSize()[0], command.compact ? 190 : Math.max(420, next.settings.expandedHeight || 760));
+          }
+          checkReminders();
+          return { ok: true, state: snapshot() };
         }
         case 'open-data': await shell.openPath(dataDirectory); return { ok: true, state: snapshot() };
         case 'open-project': await shell.openExternal('https://github.com/Gemini-yzc/deskcue'); return { ok: true, state: snapshot() };
@@ -389,8 +495,13 @@ function createWindow() {
   window.once('ready-to-show', async () => {
     window.showInactive();
     try { await applyMode(state.settings.mode); }
-    catch (error) { report(error); commit({ ...state, settings: { ...state.settings, mode: 'normal' } }); }
-    if (store.recovered) dialog.showMessageBox(window, { type: 'warning', message: '已从有效备份恢复数据', detail: '损坏的原文件已保留在 data 目录，请检查恢复的事项。' });
+    catch (error) {
+      report(error);
+      try { await applyMode('normal'); commit({ ...state, settings: { ...state.settings, mode: 'normal' } }); }
+      catch (fallbackError) { report(fallbackError); }
+    }
+    if (store.recovered) dialog.showMessageBox(window, { type: 'warning', message: '已从有效备份恢复数据',
+      detail: store.recoveredMissing ? '主文件此前缺失，请检查从备份恢复的事项。' : '损坏的原文件已保留在 data 目录，请检查恢复的事项。' });
   });
   window.on('close', event => { if (!quitting) { event.preventDefault(); window.hide(); } });
   const saveBounds = () => {
@@ -400,7 +511,8 @@ function createWindow() {
       try { commit({ ...state, settings: { ...state.settings, bounds: window.getBounds() } }); } catch (error) { report(error); }
     }, 600);
   };
-  window.on('move', saveBounds); window.on('resize', saveBounds);
+  window.on('move', saveBounds);
+  window.on('resize', () => { updateDesktopShape(); saveBounds(); });
 }
 if (!app.requestSingleInstanceLock()) app.quit();
 else {
@@ -409,6 +521,7 @@ else {
     try {
       if (startupError) throw startupError;
       store = new Storage(dataDirectory); state = store.load(); backgrounds = new Backgrounds(dataDirectory);
+      protocol.handle('deskcue-background', serveBackground);
       state = configureTimeZone(state, state.settings.timeZone, new Date(), systemTimeZone());
       state.settings.backgroundGarbage = backgrounds.cleanup(state.settings.backgroundGarbage, state.settings.backgrounds);
       commit(state);

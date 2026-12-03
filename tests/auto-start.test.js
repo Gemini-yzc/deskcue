@@ -1,13 +1,12 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { createAutoStart } = require('../src/auto-start');
+const { createTempDirectory } = require('./temp-directory');
 
 test('registers on first launch, remembers opt-out, and can register a moved portable EXE', t => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcue-auto-start-'));
-  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const directory = createTempDirectory(t, 'deskcue-auto-start-');
   const executable = path.join(directory, '便携版', 'DeskCue.exe');
   const options = {
     startupDirectory: directory,

@@ -21,7 +21,7 @@ class Backgrounds {
     if (bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) extension = 'png';
     else if (bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255) extension = 'jpg';
     else if (bytes.subarray(0, 4).toString() === 'RIFF' && bytes.subarray(8, 12).toString() === 'WEBP') extension = 'webp';
-    if (!extension || !decode(bytes)) throw new Error('图片无法读取，请使用有效的PNG、JPG或WebP');
+    if (!extension || !(await decode(bytes, extension))) throw new Error('图片无法读取，请使用有效的PNG、JPG或WebP');
     const id = crypto.createHash('sha256').update(bytes).digest('hex');
     const images = [...(settings.backgrounds || [])].sort((a, b) => a.addedAt.localeCompare(b.addedAt));
     const duplicate = images.find(image => image.id === id);

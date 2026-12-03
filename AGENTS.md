@@ -22,12 +22,13 @@
 - `docs/SPEC.md`：功能与验收规格。
 - `windows-window.*`：保留上游 Windows 桌面层接口。
 - `dist/`、`data/`、`work/`：本地产物，不纳入Git。
+- 本机各版本的 DeskCue 便携 EXE 统一放在 `dist/` 根目录，保留带版本号的文件名，共用 `dist/data/`。升级时将新版 EXE 放在同一目录，切换前从托盘退出正在运行的版本。
 
 ## 开发命令
 
 ### 安装依赖
 
-`npm ci`。若 Electron 下载失败，按 README 的安装说明处理。
+`npm ci` 后执行 `npm run electron:install` 下载并校验 Electron 运行时。
 
 ### 启动与调试
 

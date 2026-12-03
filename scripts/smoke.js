@@ -8,7 +8,7 @@ const executable = process.argv[2] ? path.resolve(process.argv[2]) : path.join(r
 const packaged = Boolean(process.argv[2]);
 const label = packaged ? 'packaged' : 'source';
 const portableDefault = process.argv.includes('--portable-default');
-const base = path.join(root, 'work', `smoke-${label}-${Date.now()}`);
+const base = path.join(root, 'tmp', `smoke-${label}-${Date.now()}`);
 const directory = portableDefault ? path.join(base, 'data') : base;
 fs.mkdirSync(directory, { recursive: true });
 const launchExecutable = portableDefault ? path.join(base, 'DeskCue.exe') : executable;
@@ -38,9 +38,13 @@ const imageId = crypto.createHash('sha256').update(imageBytes).digest('hex');
 fs.mkdirSync(path.join(directory, 'backgrounds'), { recursive: true });
 fs.writeFileSync(path.join(directory, 'backgrounds', `${imageId}.png`), imageBytes);
 const imageFixture = { id: imageId, file: `${imageId}.png`, name: '虚构测试背景.png', addedAt: now.toISOString() };
+const webpBytes = Buffer.from('UklGRjAAAABXRUJQVlA4ICQAAABwAQCdASoCAAIAAUAmJZQCdAFAAAD++HyutJpJuYwmkjsAAAA=', 'base64');
+const webpId = crypto.createHash('sha256').update(webpBytes).digest('hex');
+const webpFixture = { id: webpId, file: `${webpId}.webp`, name: '虚构测试背景.webp', addedAt: now.toISOString() };
+fs.writeFileSync(path.join(directory, 'backgrounds', webpFixture.file), webpBytes);
 fs.writeFileSync(path.join(directory, 'tasks.json'), JSON.stringify({
   version: 2, tasks: initial, settings: {
-    mode: 'normal', compact: false, backgrounds: [imageFixture], backgroundId: null,
+    mode: 'normal', compact: false, backgrounds: [imageFixture, webpFixture], backgroundId: null,
     timeZone: DEFAULT_ZONE, effectiveTimeZone: DEFAULT_ZONE,
   },
 }));
@@ -72,6 +76,20 @@ async function checkClock(zone) {
   const wall = wallTime(clock.instant, zone);
   const date = wall.slice(0, 10).split('-').map(Number);
   assert.equal(clock.text, `${date[0]}年${date[1]}月${date[2]}日 ${wall.slice(11, 16)}`);
+}
+function inspectWindowFrame() {
+  return JSON.parse(execFileSync('powershell.exe', ['-NoProfile', '-File',
+    path.join(root, 'scripts/check-desktop-frame.ps1'), '-ProcessId', String(child.pid)],
+  { encoding: 'utf8', windowsHide: true }));
+}
+function checkDesktopFrame() {
+  const frame = inspectWindowFrame();
+  assert.equal(frame.Child, true);
+  assert.equal(frame.Region, 2);
+  assert.ok(frame.RegionLeft >= frame.Left && frame.RegionLeft - frame.Left <= 4, JSON.stringify(frame));
+  assert.ok(frame.RegionTop >= frame.Top && frame.RegionTop - frame.Top <= 4, JSON.stringify(frame));
+  assert.ok(frame.RegionRight <= frame.ClientRight && frame.ClientRight - frame.RegionRight <= 4, JSON.stringify(frame));
+  assert.ok(frame.RegionBottom <= frame.ClientBottom && frame.ClientBottom - frame.RegionBottom <= 4, JSON.stringify(frame));
 }
 async function launch() {
   const log = fs.openSync(path.join(directory, 'process.log'), 'a');
@@ -146,6 +164,16 @@ async function run() {
   assert.equal(await evaluate('getComputedStyle(document.querySelector("#wallpaper")).backgroundImage.startsWith("url(")'), true);
   assert.equal(await evaluate('getComputedStyle(document.querySelector("#wallpaper")).backgroundSize'), 'cover');
   assert.equal(await evaluate('getComputedStyle(document.querySelector("#wallpaper")).backgroundPosition'), '50% 50%');
+  await evaluate(`document.querySelector('[data-image="${webpId}"]').click()`);
+  await sleep(150);
+  assert.equal(await evaluate(`(async () => {
+    const state = await window.deskcue.read();
+    if (!state.backgroundImage.startsWith('deskcue-background://image/')) return false;
+    const image = new Image();
+    image.src = state.backgroundImage;
+    await image.decode();
+    return image.naturalWidth === 2 && image.naturalHeight === 2;
+  })()`), true);
   await evaluate('document.querySelector("#plain-background").click()'); await sleep(100);
   assert.equal(await evaluate('getComputedStyle(document.querySelector("#wallpaper")).backgroundImage'), 'none');
   await evaluate('document.querySelector("#appearance-close").click()');
@@ -170,7 +198,6 @@ async function run() {
   await waitForEditorSave();
   let disk = JSON.parse(fs.readFileSync(path.join(directory, 'tasks.json'), 'utf8'));
   assert.equal(disk.tasks.some(task => task.title === '界面保存与重启验证'), true);
-  assert.ok(disk.tasks[0].notifiedKey);
   const newWeekly = disk.tasks.find(task => task.title === '界面新增工作日提醒');
   assert.equal(newWeekly.frequency, 'weekly');
   assert.deepEqual(newWeekly.weekdays, [1, 2, 3, 4, 5]);
@@ -202,15 +229,42 @@ async function run() {
   assert.equal(moved.ok, true); assert.equal(moved.state.tasks.filter(t=>t.category==='action' && t.priority===0)[0].id, peer.id);
   const auto = await evaluate("window.deskcue.command({type:'auto-sort'})");
   assert.equal(auto.state.tasks.filter(t=>t.category==='action' && t.priority===0)[0].id, action.id);
-  for (const mode of ['top', 'desktop', 'normal']) {
+  const originalFrame = inspectWindowFrame();
+  for (const mode of ['desktop', 'top', 'normal']) {
     const result = await evaluate(`window.deskcue.command({type:'settings',mode:'${mode}'})`);
     assert.equal(result.ok, true, result.error); assert.equal(result.state.settings.mode, mode);
+    assert.equal(await evaluate('getComputedStyle(document.querySelector(".resize-e")).display !== "none"'), mode === 'desktop');
+    if (mode === 'desktop') {
+      checkDesktopFrame();
+      const bounds = await evaluate('({width:innerWidth,height:innerHeight})');
+      const x = bounds.width - 2;
+      const y = Math.floor(bounds.height / 2);
+      await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 });
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: x + 45, y, button: 'left', buttons: 1 });
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: x + 45, y, button: 'left', buttons: 0, clickCount: 1 });
+      await sleep(250);
+      assert.equal(await evaluate('innerWidth'), bounds.width + 45);
+      assert.equal(await evaluate('innerHeight'), bounds.height);
+      const origin = await evaluate('({x:screenX,y:screenY})');
+      await cdp('Input.dispatchMouseEvent', { type: 'mousePressed', x: 2, y: 2, button: 'left', buttons: 1, clickCount: 1 });
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseMoved', x: -18, y: -18, button: 'left', buttons: 1 });
+      await cdp('Input.dispatchMouseEvent', { type: 'mouseReleased', x: -18, y: -18, button: 'left', buttons: 0, clickCount: 1 });
+      await sleep(250);
+      assert.deepEqual(await evaluate('({x:screenX,y:screenY,width:innerWidth,height:innerHeight})'),
+        { x: origin.x - 20, y: origin.y - 20, width: bounds.width + 65, height: bounds.height + 20 });
+      checkDesktopFrame();
+    } else {
+      const frame = inspectWindowFrame();
+      assert.equal(frame.Child, false);
+      assert.equal(frame.Thick, originalFrame.Thick);
+      assert.equal(frame.Region, originalFrame.Region);
+    }
   }
   const beforeRestart = await evaluate('window.deskcue.read()');
   stop(); await sleep(800); await launch();
   const afterRestart = await evaluate('window.deskcue.read()');
   assert.deepEqual(afterRestart.tasks, beforeRestart.tasks);
-  assert.equal(afterRestart.tasks.find(task => task.id === weekly.id).weeklyMisses.every(miss => miss.notified), true);
+  assert.equal(afterRestart.tasks.find(task => task.id === weekly.id).weeklyMisses.length, 2);
   await evaluate(`document.querySelector('${weeklyRow} .task-title').click()`);
   assert.deepEqual(await evaluate(checkedWeekdays), [weekday(today)]);
   await evaluate('document.querySelector("#cancel-edit").click()');
@@ -260,6 +314,25 @@ async function run() {
   stop(); await sleep(800); await launch(); await sleep(600);
   const savedZone = (await evaluate('window.deskcue.read()')).settings;
   assert.equal(savedZone.timeZone, 'system');
-  console.log(JSON.stringify({ ok: true, executable: launchExecutable, directory, screenshot: path.join(directory, 'panel.png'), rowHeights: layout.map(row=>row.height), checks: ['group-order', 'continuous-reminder', 'single-line-layout', 'daily-help', 'eight-palettes', 'background-gallery-cover', 'drag-order-and-reset', 'english-brand', 'more-menu', '360px-width', 'editor-save', 'daily-closure', 'transfer', 'cancel-restore', 'compact-window', 'reload-persistence', 'three-window-modes', 'process-restart-persistence', 'weekly-catch-up-and-acknowledgement', 'weekly-day-selection-and-edit', 'global-time-zone-switch-and-system-follow', ...(portableDefault ? ['exe-adjacent-data'] : [])] }, null, 2));
+  const backupBlock = path.join(directory, 'backups', `${dateKey(new Date(), savedZone.effectiveTimeZone)}.json.tmp`);
+  fs.mkdirSync(backupBlock);
+  try {
+    await evaluate('document.querySelector("#compact").click()');
+    await sleep(200);
+    assert.equal(await evaluate('!document.querySelector("#error").hidden && document.querySelector("#error").textContent.includes("备份未完成")'), true);
+  } finally { fs.rmdirSync(backupBlock); }
+  result = await evaluate('window.deskcue.command({type:"settings",compact:false})');
+  assert.equal(result.ok, true);
+  assert.equal(result.state.backupWarning, '');
+
+  const primaryBlock = path.join(directory, 'tasks.json.tmp');
+  fs.mkdirSync(primaryBlock);
+  try {
+    const height = await evaluate('innerHeight');
+    result = await evaluate('window.deskcue.command({type:"settings",compact:true})');
+    assert.equal(result.ok, false);
+    assert.equal(await evaluate('innerHeight'), height);
+  } finally { fs.rmdirSync(primaryBlock); }
+  console.log(JSON.stringify({ ok: true, executable: launchExecutable, directory, screenshot: path.join(directory, 'panel.png'), rowHeights: layout.map(row=>row.height), checks: ['group-order', 'continuous-reminder', 'single-line-layout', 'daily-help', 'eight-palettes', 'background-gallery-cover', 'webp-decode-and-display', 'drag-order-and-reset', 'english-brand', 'more-menu', '360px-width', 'editor-save', 'daily-closure', 'transfer', 'cancel-restore', 'compact-window', 'reload-persistence', 'three-window-modes', 'desktop-edge-resize', 'process-restart-persistence', 'weekly-catch-up-and-acknowledgement', 'weekly-day-selection-and-edit', 'global-time-zone-switch-and-system-follow', 'backup-warning-persists', 'compact-save-failure-keeps-height', ...(portableDefault ? ['exe-adjacent-data'] : [])] }, null, 2));
 }
 run().catch(error => { console.error(error); process.exitCode = 1; }).finally(stop);

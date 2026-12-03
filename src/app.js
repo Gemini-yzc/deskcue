@@ -14,6 +14,7 @@ const weekdayOrder = [1, 2, 3, 4, 5, 6, 0];
 const zoneLabels = new Map();
 let timeZones;
 let clockFormatter;
+let operationError = '';
 function zoneLabel(zone) {
   if (zone === 'system') return '跟随电脑';
   if (zone === 'America/Los_Angeles') return '太平洋时间';
@@ -73,6 +74,11 @@ function missMarkup(task, datesOpen) {
   </li>`;
 }
 function error(message) {
+  operationError = message;
+  renderErrors();
+}
+function renderErrors() {
+  const message = [operationError, state?.backupWarning && `事项已保存，但备份未完成：${state.backupWarning}`].filter(Boolean).join('。');
   $('#error').textContent = message; $('#error').hidden = !message;
   const appearanceError = $('#appearance-error');
   if (appearanceError) { appearanceError.textContent = message; appearanceError.hidden = !message; }
@@ -134,6 +140,7 @@ function render() {
   const active = state.tasks.filter(task => task.status === 'active');
   const total = state.tasks.filter(task => task.reminding || pendingMisses(task).length).length;
   document.body.classList.toggle('compact', state.settings.compact);
+  document.body.classList.toggle('desktop-mode', state.settings.mode === 'desktop');
   $('#compact').setAttribute('aria-label', state.settings.compact ? '展开面板' : '收起面板');
   $('#summary').textContent = `定期 ${active.filter(t => t.category === 'daily').length}　·　本人 ${active.filter(t => t.category === 'action').length}　·　外部 ${active.filter(t => t.category === 'waiting').length}${total ? `　｜ ${total} 项待确认` : ''}`;
   $('#summary').classList.toggle('summary-alert', state.tasks.some(task => task.reminding || task.missAlert));
@@ -152,7 +159,7 @@ function render() {
   $('#groups').innerHTML = (archivedMisses ? `<ul class="tasks">${archivedMisses}</ul>` : '') + groups;
   $('#auto-sort').disabled = !state.tasks.some(task => Number.isFinite(task.manualOrder));
   renderAppearance();
-  if (state.backupWarning) error(`事项已保存，但备份未完成：${state.backupWarning}`);
+  renderErrors();
 }
 function applyAppearance() {
   const palette = window.DeskCueThemes[state.settings.theme] || window.DeskCueThemes.sage;
@@ -319,6 +326,24 @@ $('#groups').addEventListener('keydown', event => {
 });
 window.deskcue.onState(value => { state = value; render(); }); window.deskcue.onError(error);
 window.deskcue.onNew(() => { if (!$('#editor').open) edit(); });
+for (const edge of ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']) {
+  const grip = document.createElement('div');
+  grip.className = `desktop-resize resize-${edge}`;
+  grip.setAttribute('aria-hidden', 'true');
+  grip.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    grip.setPointerCapture(event.pointerId);
+    window.deskcue.resizeDesktop({ phase: 'start', edge, x: event.screenX, y: event.screenY });
+  });
+  grip.addEventListener('pointermove', event => {
+    if (grip.hasPointerCapture(event.pointerId)) {
+      window.deskcue.resizeDesktop({ phase: 'move', x: event.screenX, y: event.screenY });
+    }
+  });
+  grip.addEventListener('lostpointercapture', () => window.deskcue.resizeDesktop({ phase: 'end' }));
+  document.body.append(grip);
+}
 window.deskcue.read().then(value => { state = value; render(); }).catch(failure => error(failure.message));
 document.addEventListener('visibilitychange', () => { if (!document.hidden) renderClock(); });
 tickClock();

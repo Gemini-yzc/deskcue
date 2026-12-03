@@ -59,6 +59,11 @@ function validateTask(input, previous = null, now = new Date(), zone) {
   if (task.category === 'daily' && task.reminderMode === 'absolute') throw new Error('每日事项使用每日时间提醒');
   if (task.category !== 'daily' && task.reminderMode === 'relative' && !(task.category === 'waiting' ? task.followUpAt || task.dueAt : task.dueAt)) throw new Error('提前提醒需要先设置截止或跟进时间');
   if (task.reminderMode === 'absolute' && !task.reminderAt) throw new Error('请选择提醒时间');
+  if (task.category === 'action' && previous?.reminderFold && task.reminderMode === 'absolute' &&
+      task.reminderAt?.slice(0, 16) === previous.reminderAt.slice(0, 16)) {
+    task.reminderAt = previous.reminderAt;
+    task.reminderFold = previous.reminderFold;
+  }
   if (task.category === 'daily') {
     task.frequency = input.frequency ?? 'daily';
     if (!['daily', 'weekly'].includes(task.frequency)) throw new Error('重复频率无效');
@@ -137,9 +142,21 @@ function reminderState(task, now = new Date(), zone) {
     if (!anchor) return { active: false, key: '', at: null };
     const lead = task.reminderMode === 'relative' ? task.leadMinutes : 0;
     at = taskInstant(anchor, zone) - lead * 60000;
-    key = wallValue(anchor) ? `once:${Date.parse(`${anchor}Z`)}:${lead}` : `once:${at}`;
+    const fold = task.reminderMode === 'absolute' && task.reminderFold;
+    if (fold && wallTime(at + fold, zone) === wallTime(at, zone)) at += fold;
+    key = wallValue(anchor) ? `once:${Date.parse(`${anchor}Z`)}:${lead}${fold ? `:${fold}` : ''}` : `once:${at}`;
   }
   return { active: Number.isFinite(at) && now.getTime() >= at, key, at };
+}
+function transferWaitingTask(input, previous, now, zone) {
+  const reminder = reminderState(previous, now, zone);
+  if (reminder.at === null) return validateTask({ ...input, category: 'action' }, previous, now, zone);
+  const reminderAt = wallTime(reminder.at, zone);
+  const next = validateTask({ ...input, category: 'action', reminderMode: 'absolute', reminderAt }, previous, now, zone);
+  const fold = reminder.at - taskInstant(reminderAt, zone);
+  if (fold > 0) next.reminderFold = fold;
+  if (previous.notifiedKey === reminder.key) next.notifiedKey = reminderState(next, now, zone).key;
+  return next;
 }
 function cancelExpiry(canceledAt, zone) {
   const date = new Date(`${wallTime(canceledAt, zone)}Z`);
@@ -192,5 +209,5 @@ function completeTask(task, now = new Date(), zone) {
 module.exports = {
   CATEGORIES, STATUSES, dateKey, validDate, validateTask, isWeekly, weeklyToday,
   collectWeeklyMisses, canAnnounceWeeklyMisses, acknowledgeWeeklyMisses, reminderState, cancelExpiry, purgeCanceled,
-  sortedTasks, completeTask, reorderTasks, occurrenceDay, occurrenceDone,
+  sortedTasks, completeTask, reorderTasks, occurrenceDay, occurrenceDone, transferWaitingTask,
 };

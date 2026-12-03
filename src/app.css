@@ -11,6 +11,19 @@
 }
 
 * { box-sizing: border-box; }
+.desktop-resize { display: none; }
+.desktop-mode .desktop-resize {
+  display: block; position: fixed; z-index: 35; touch-action: none;
+}
+.resize-n, .resize-s { left: 8px; right: 8px; height: 4px; cursor: ns-resize; }
+.resize-w, .resize-e { top: 8px; bottom: 8px; width: 4px; cursor: ew-resize; }
+.resize-nw, .resize-ne, .resize-sw, .resize-se { width: 8px; height: 8px; }
+.resize-nw, .resize-se { cursor: nwse-resize; }
+.resize-ne, .resize-sw { cursor: nesw-resize; }
+.resize-n, .resize-nw, .resize-ne { top: 0; }
+.resize-s, .resize-sw, .resize-se { bottom: 0; }
+.resize-w, .resize-nw, .resize-sw { left: 0; }
+.resize-e, .resize-ne, .resize-se { right: 0; }
 body {
   margin: 0;
   background: var(--bg);

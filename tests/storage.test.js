@@ -1,12 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { Storage, parseState, configureTimeZone, migrateState } = require('../src/storage');
 const { validateTask, dateKey, collectWeeklyMisses, acknowledgeWeeklyMisses, reminderState } = require('../src/domain');
 const { DEFAULT_ZONE } = require('../src/time-zone');
-function setup(t) { const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'deskcue-test-')); t.after(() => fs.rmSync(directory, { recursive: true, force: true })); return new Storage(directory); }
+const { createTempDirectory } = require('./temp-directory');
+function setup(t) { return new Storage(createTempDirectory(t, 'deskcue-storage-test-')); }
 function task(patch = {}) { return { ...validateTask({ title: '中文保存测试', category: 'action', priority: 1, reminderMode: 'off' }), ...patch }; }
 test('原子保存后重启恢复所有事项、提醒标记和设置', t => {
   const store = setup(t);
@@ -27,6 +27,29 @@ test('没有有效备份时拒绝静默重置数据', t => {
   const store = setup(t); fs.writeFileSync(store.file, '{broken');
   assert.throws(() => store.load(), /没有可用备份/);
   assert.equal(fs.readFileSync(store.file, 'utf8'), '{broken');
+});
+test('主文件缺失时从同一天的备份恢复，保留事项', t => {
+  const store = setup(t);
+  const state = store.load();
+  state.tasks.push(task());
+  store.save(state);
+  fs.renameSync(store.file, `${store.file}.moved`);
+  assert.deepEqual(store.load(), state);
+  assert.equal(store.recoveredMissing, true);
+  assert.deepEqual(parseState(fs.readFileSync(path.join(store.backups, store.backupNames()[0]), 'utf8')), state);
+});
+test('背景待清理列表损坏时恢复备份，主文件缺失且备份损坏时保留备份', t => {
+  const store = setup(t);
+  const state = store.load();
+  state.tasks.push(task());
+  store.save(state);
+  fs.writeFileSync(store.file, JSON.stringify({ ...state, settings: { ...state.settings, backgroundGarbage: {} } }));
+  assert.deepEqual(store.load(), state);
+  fs.renameSync(store.file, `${store.file}.moved`);
+  const backup = path.join(store.backups, store.backupNames()[0]);
+  fs.writeFileSync(backup, '{bad');
+  assert.throws(() => store.load(), /没有可用备份/);
+  assert.equal(fs.readFileSync(backup, 'utf8'), '{bad');
 });
 test('过期取消事项同时从主文件和保留备份中清除', t => {
   const store = setup(t); const state = store.load();
