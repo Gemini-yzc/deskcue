@@ -41,6 +41,7 @@ let activeNotification;
 let retryNotificationsAfter = 0;
 let desktopResize;
 let desktopInsets;
+let desktopDialogBounds;
 const thumbnails = new Map();
 const iconPath = path.join(__dirname, 'build', 'icon.ico');
 
@@ -142,7 +143,7 @@ function showWindow() {
   checkReminders();
   if (window.isMinimized()) window.restore();
   window.show();
-  if (state.settings.mode !== 'desktop') window.focus();
+  if (state.settings.mode !== 'desktop' || desktopDialogBounds) window.focus();
 }
 function setTrayAlert(count) {
   if (pendingAlertCount === count) return;
@@ -306,9 +307,50 @@ function applyMode(mode) {
 function assertSender(event) {
   if (!window || event.sender !== window.webContents || !event.senderFrame || event.senderFrame.url !== window.webContents.getURL()) throw new Error('无效调用来源');
 }
+async function restoreDesktopAfterDialog() {
+  if (!desktopDialogBounds) return;
+  const wasVisible = window.isVisible();
+  try {
+    await applyMode(state.settings.mode);
+  } catch (error) {
+    try { await applyMode('normal'); } catch (fallbackError) { report(fallbackError); }
+    throw error;
+  } finally {
+    if (!window.isDestroyed()) {
+      window.setBounds(desktopDialogBounds);
+      if (!wasVisible) window.hide();
+    }
+    desktopDialogBounds = null;
+  }
+}
+async function focusDesktopDialog() {
+  if (state.settings.mode !== 'desktop' || desktopDialogBounds) return;
+  await modeQueue.catch(() => {});
+  if (quitting || window.isDestroyed()) return;
+  desktopDialogBounds = window.getBounds();
+  desktopResize = null;
+  clearTimeout(boundsTimer);
+  try {
+    await applyMode('normal');
+    if (quitting || window.isDestroyed()) return;
+    const area = screen.getDisplayMatching(desktopDialogBounds).workArea;
+    const bounds = { ...desktopDialogBounds };
+    if (state.settings.compact) {
+      bounds.height = Math.min(area.height, Math.max(420, state.settings.expandedHeight || 760));
+      bounds.y = Math.max(area.y, Math.min(bounds.y, area.y + area.height - bounds.height));
+    }
+    window.setBounds(bounds);
+    window.show();
+    window.moveTop();
+    window.focus();
+  } catch (error) {
+    try { await restoreDesktopAfterDialog(); } catch (restoreError) { report(restoreError); }
+    throw error;
+  }
+}
 function resizeDesktop(event, input) {
   assertSender(event);
-  if (state.settings.mode !== 'desktop' || input?.phase === 'end') {
+  if (state.settings.mode !== 'desktop' || desktopDialogBounds || input?.phase === 'end') {
     desktopResize = null;
     return;
   }
@@ -340,6 +382,14 @@ function installHandlers() {
     try {
       assertSender(event);
       if (!command || typeof command !== 'object') throw new Error('操作无效');
+      if (command.type === 'focus-desktop-dialog') {
+        await focusDesktopDialog();
+        return { ok: true };
+      }
+      if (command.type === 'restore-desktop-after-dialog') {
+        await restoreDesktopAfterDialog();
+        return { ok: true };
+      }
       if (command.type === 'time-zone') {
         const setting = validateTimeZone(command.timeZone);
         const systemZone = setting === FOLLOW_SYSTEM ? await readSystemTimeZone() : undefined;
@@ -505,6 +555,7 @@ function createWindow() {
   });
   window.on('close', event => { if (!quitting) { event.preventDefault(); window.hide(); } });
   const saveBounds = () => {
+    if (desktopDialogBounds) return;
     clearTimeout(boundsTimer);
     boundsTimer = setTimeout(() => {
       if (quitting || !window || window.isDestroyed()) return;

@@ -119,12 +119,20 @@ function stop() {
   if (child?.pid) { try { execFileSync('taskkill.exe', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }); } catch {} }
   child = null;
 }
-async function waitForEditorSave() {
-  for (let tries = 0; tries < 30; tries++) {
-    if (!(await evaluate('document.querySelector("#editor").open'))) return;
+async function waitForDialog(open = false, selector = '#editor') {
+  for (let tries = 0; tries < 60; tries++) {
+    if (await evaluate(`document.querySelector(${JSON.stringify(selector)}).open`) === open) return;
     await sleep(200);
   }
-  assert.fail('Task editor did not close after saving');
+  assert.fail(`${selector} did not ${open ? 'open' : 'close'}`);
+}
+async function waitForDesktopPanel(selector) {
+  await waitForDialog(false, selector);
+  for (let tries = 0; tries < 12; tries++) {
+    if (inspectWindowFrame().Child) return;
+    await sleep(200);
+  }
+  assert.fail('Closing the editor should reattach the desktop panel');
 }
 async function run() {
   await launch();
@@ -182,7 +190,7 @@ async function run() {
   // Exercise the actual editor form and save IPC, rather than only writing test data.
   await evaluate('document.querySelector("#add").click()');
   await evaluate(`document.querySelector('[name=title]').value='界面保存与重启验证'; document.querySelector('[name=category]').value='action'; document.querySelector('[name=category]').dispatchEvent(new Event('change')); document.querySelector('[name=reminderMode]').value='off'; document.querySelector('[name=reminderMode]').dispatchEvent(new Event('change')); document.querySelector('#task-form').requestSubmit()`);
-  await waitForEditorSave();
+  await waitForDialog();
   await evaluate('document.querySelector("#add").click()');
   const weeklyOptions = '#weekday-field input[name="weekdays"]';
   const checkedWeekdays = `Array.from(document.querySelectorAll('${weeklyOptions}:checked'), input => Number(input.value))`;
@@ -195,7 +203,7 @@ async function run() {
   await evaluate(`for (const input of document.querySelectorAll('${weeklyOptions}')) {
     if (Number(input.value) >= 1 && Number(input.value) <= 5) input.click();
   } document.querySelector('#task-form').requestSubmit()`);
-  await waitForEditorSave();
+  await waitForDialog();
   let disk = JSON.parse(fs.readFileSync(path.join(directory, 'tasks.json'), 'utf8'));
   assert.equal(disk.tasks.some(task => task.title === '界面保存与重启验证'), true);
   const newWeekly = disk.tasks.find(task => task.title === '界面新增工作日提醒');
@@ -236,6 +244,45 @@ async function run() {
     assert.equal(await evaluate('getComputedStyle(document.querySelector(".resize-e")).display !== "none"'), mode === 'desktop');
     if (mode === 'desktop') {
       checkDesktopFrame();
+      const geometry = '({x:screenX,y:screenY,width:innerWidth,height:innerHeight})';
+      const desktopBounds = await evaluate(geometry);
+      await evaluate('document.querySelector("#add").click()');
+      await waitForDialog(true);
+      assert.equal(inspectWindowFrame().Child, false);
+      assert.equal(await evaluate('document.activeElement.name'), 'title');
+      await cdp('Input.dispatchKeyEvent', { type: 'keyDown', code: 'KeyA', key: 'A', text: 'A', windowsVirtualKeyCode: 65 });
+      await cdp('Input.dispatchKeyEvent', { type: 'keyUp', code: 'KeyA', key: 'A', windowsVirtualKeyCode: 65 });
+      assert.equal(await evaluate('document.activeElement.value'), 'A');
+      await evaluate('document.querySelector("#cancel-edit").click()');
+      await waitForDesktopPanel();
+      assert.deepEqual(await evaluate(geometry), desktopBounds);
+      await evaluate('document.querySelector("#add").click()');
+      await waitForDialog(true);
+      const title = '桌面模式输入验证';
+      await cdp('Input.insertText', { text: title });
+      await evaluate(`document.querySelector('#editor [name="reminderMode"]').value = 'off';
+        document.querySelector('#task-form').requestSubmit()`);
+      await waitForDesktopPanel();
+      assert.equal(await evaluate('window.deskcue.read().then(state => state.settings.mode)'), 'desktop');
+      assert.equal(await evaluate(`window.deskcue.read().then(state => state.tasks.filter(task => task.title === ${JSON.stringify(title)}).length)`), 1);
+      assert.deepEqual(await evaluate(geometry), desktopBounds);
+      checkDesktopFrame();
+      for (const close of [
+        'document.querySelector("#time-zone-close").click()',
+        'document.querySelector("#time-zone-dialog").requestClose()',
+        'document.querySelector("#time-zone-form").requestSubmit()',
+      ]) {
+        await evaluate('document.querySelector("#time-zone").click()');
+        await waitForDialog(true, '#time-zone-dialog');
+        assert.equal(inspectWindowFrame().Child, false);
+        assert.equal(await evaluate('document.activeElement.id'), 'time-zone-search');
+        await cdp('Input.insertText', { text: 'Los Angeles' });
+        assert.equal(await evaluate('document.querySelector("#time-zone-search").value'), 'Los Angeles');
+        assert.equal(await evaluate('document.querySelector("#time-zone-options").value'), DEFAULT_ZONE);
+        await evaluate(close);
+        await waitForDesktopPanel('#time-zone-dialog');
+        assert.deepEqual(await evaluate(geometry), desktopBounds);
+      }
       const bounds = await evaluate('({width:innerWidth,height:innerHeight})');
       const x = bounds.width - 2;
       const y = Math.floor(bounds.height / 2);
@@ -273,7 +320,7 @@ async function run() {
   await evaluate(`for (const input of document.querySelectorAll('${weeklyOptions}')) {
     if ([0, 2, 4].includes(Number(input.value))) input.click();
   } document.querySelector('#task-form').requestSubmit()`);
-  await waitForEditorSave();
+  await waitForDialog();
   await evaluate(`document.querySelector('${weeklyRow} .complete').click()`); await sleep(200);
   assert.equal(await evaluate(`!!document.querySelector('${weeklyNotice}') && !document.querySelector('${weeklyRow}').classList.contains('reminding')`), true);
   await evaluate(`document.querySelector('${weeklyNotice} button').click()`); await sleep(200);
@@ -333,6 +380,6 @@ async function run() {
     assert.equal(result.ok, false);
     assert.equal(await evaluate('innerHeight'), height);
   } finally { fs.rmdirSync(primaryBlock); }
-  console.log(JSON.stringify({ ok: true, executable: launchExecutable, directory, screenshot: path.join(directory, 'panel.png'), rowHeights: layout.map(row=>row.height), checks: ['group-order', 'continuous-reminder', 'single-line-layout', 'daily-help', 'eight-palettes', 'background-gallery-cover', 'webp-decode-and-display', 'drag-order-and-reset', 'english-brand', 'more-menu', '360px-width', 'editor-save', 'daily-closure', 'transfer', 'cancel-restore', 'compact-window', 'reload-persistence', 'three-window-modes', 'desktop-edge-resize', 'process-restart-persistence', 'weekly-catch-up-and-acknowledgement', 'weekly-day-selection-and-edit', 'global-time-zone-switch-and-system-follow', 'backup-warning-persists', 'compact-save-failure-keeps-height', ...(portableDefault ? ['exe-adjacent-data'] : [])] }, null, 2));
+  console.log(JSON.stringify({ ok: true, executable: launchExecutable, directory, screenshot: path.join(directory, 'panel.png'), rowHeights: layout.map(row=>row.height), checks: ['group-order', 'continuous-reminder', 'single-line-layout', 'daily-help', 'eight-palettes', 'background-gallery-cover', 'webp-decode-and-display', 'drag-order-and-reset', 'english-brand', 'more-menu', '360px-width', 'editor-save', 'daily-closure', 'transfer', 'cancel-restore', 'compact-window', 'reload-persistence', 'three-window-modes', 'desktop-editor-input', 'desktop-time-zone-search', 'desktop-edge-resize', 'process-restart-persistence', 'weekly-catch-up-and-acknowledgement', 'weekly-day-selection-and-edit', 'global-time-zone-switch-and-system-follow', 'backup-warning-persists', 'compact-save-failure-keeps-height', ...(portableDefault ? ['exe-adjacent-data'] : [])] }, null, 2));
 }
 run().catch(error => { console.error(error); process.exitCode = 1; }).finally(stop);

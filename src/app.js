@@ -1,4 +1,6 @@
 const $ = selector => document.querySelector(selector);
+const editor = $('#editor');
+const timeZoneDialog = $('#time-zone-dialog');
 const form = $('#task-form');
 const field = name => form.elements.namedItem(name);
 const weekdayField = $('#weekday-field');
@@ -7,6 +9,7 @@ const escapeText = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&':
 let state;
 let editingId = null;
 let saving = false;
+let desktopDialog;
 const collapsed = new Set();
 let draggingId = null;
 const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -196,7 +199,21 @@ function updateFields() {
   $('#lead-field').hidden = daily || mode.value !== 'relative';
   $('#absolute-field').hidden = mode.value !== 'absolute';
 }
-function edit(task = null) {
+async function focusDesktopDialog(dialog) {
+  desktopDialog = dialog;
+  try {
+    const result = await window.deskcue.command({ type: 'focus-desktop-dialog' });
+    if (!result.ok) throw new Error(result.error);
+    return true;
+  } catch (failure) {
+    desktopDialog = null;
+    error(failure.message);
+    return false;
+  }
+}
+async function edit(task = null) {
+  if (!state || desktopDialog || editor.open || timeZoneDialog.open) return;
+  if (state.settings.mode === 'desktop' && !await focusDesktopDialog(editor)) return;
   editingId = task?.id || null; form.reset(); $('#form-error').hidden = true;
   $('#weekday-error').hidden = true;
   $('#editor-title').textContent = task ? '编辑事项' : '新增事项';
@@ -207,7 +224,26 @@ function edit(task = null) {
   if (!task) { field('category').value = 'daily'; field('reminderMode').value = 'relative'; field('startDate').value = state.today; }
   for (const name of ['followUpAt', 'reminderAt']) field(name).value = task?.[name]?.slice(0, 16) || '';
   const due = task?.dueAt || ''; field('dueDate').value = due.slice(0, 10); field('dueTime').value = due ? due.slice(11, 16) : '18:00';
-  updateFields(); $('#editor').showModal(); field('title').focus();
+  updateFields(); editor.showModal(); field('title').focus();
+}
+async function closeTextDialog(dialog) {
+  if (!dialog.open) return;
+  dialog.close();
+  if (desktopDialog !== dialog) return;
+  try {
+    const result = await window.deskcue.command({ type: 'restore-desktop-after-dialog' });
+    if (!result.ok) throw new Error(result.error);
+  } catch (failure) {
+    error(failure.message);
+  } finally {
+    desktopDialog = null;
+  }
+}
+for (const dialog of [editor, timeZoneDialog]) {
+  dialog.addEventListener('cancel', event => {
+    event.preventDefault();
+    closeTextDialog(dialog);
+  });
 }
 $('#task-form').addEventListener('submit', async event => {
   event.preventDefault(); if (saving) return;
@@ -230,7 +266,7 @@ $('#task-form').addEventListener('submit', async event => {
     saving = true;
     const result = await window.deskcue.command({ type: 'save', id: editingId, task: values });
     if (!result.ok) throw new Error(result.error);
-    state = result.state; render(); $('#editor').close(); error('');
+    state = result.state; render(); error(''); closeTextDialog(editor);
   } catch (failure) { $('#form-error').textContent = failure.message; $('#form-error').hidden = false; }
   finally { saving = false; }
 });
@@ -260,7 +296,7 @@ $('#compact').addEventListener('click', () => command({ type: 'settings', compac
 $('#summary').addEventListener('click', () => command({ type: 'settings', compact: !state.settings.compact }));
 $('#hide').addEventListener('click', () => command({ type: 'hide' })); $('#data').addEventListener('click', () => command({ type: 'open-data' }));
 $('#project').addEventListener('click', () => command({ type: 'open-project' }));
-for (const id of ['dismiss', 'cancel-edit']) $(`#${id}`).addEventListener('click', () => $('#editor').close());
+for (const id of ['dismiss', 'cancel-edit']) $(`#${id}`).addEventListener('click', () => closeTextDialog(editor));
 field('category').addEventListener('change', updateFields); field('reminderMode').addEventListener('change', updateFields);
 field('frequency').addEventListener('change', updateFields);
 weekdayField.addEventListener('change', event => { if (event.target.checked) $('#weekday-error').hidden = true; });
@@ -271,7 +307,9 @@ $('#appearance-close').addEventListener('click', () => $('#appearance-dialog').c
 $('#theme-grid').addEventListener('click', event => { const button = event.target.closest('[data-theme]'); if (button) command({ type: 'settings', theme: button.dataset.theme }); });
 $('#image-gallery').addEventListener('click', event => { const button = event.target.closest('[data-image]'); if (button) command({ type: 'settings', backgroundId: button.dataset.image }); });
 $('#plain-background').addEventListener('click', () => command({ type: 'settings', backgroundId: null }));
-$('#time-zone').addEventListener('click', () => {
+$('#time-zone').addEventListener('click', async () => {
+  if (!state || desktopDialog || editor.open || timeZoneDialog.open || $('#mode').disabled) return;
+  if (state.settings.mode === 'desktop' && !await focusDesktopDialog(timeZoneDialog)) return;
   timeZones ||= [
     ...Intl.supportedValuesOf('timeZone'),
     ...Array.from({ length: 14 }, (_, index) => `Etc/GMT-${index + 1}`),
@@ -280,11 +318,11 @@ $('#time-zone').addEventListener('click', () => {
   $('#time-zone-search').value = '';
   $('#time-zone-error').hidden = true;
   filterTimeZones(state.settings.timeZone);
-  $('#time-zone-dialog').showModal();
+  timeZoneDialog.showModal();
   $('#time-zone-search').focus();
 });
 $('#time-zone-search').addEventListener('input', () => filterTimeZones($('#time-zone-options').value));
-$('#time-zone-close').addEventListener('click', () => $('#time-zone-dialog').close());
+$('#time-zone-close').addEventListener('click', () => closeTextDialog(timeZoneDialog));
 $('#time-zone-form').addEventListener('submit', async event => {
   event.preventDefault();
   const button = $('#time-zone-save');
@@ -294,7 +332,7 @@ $('#time-zone-form').addEventListener('submit', async event => {
     if (!result.ok) throw new Error(result.error);
     state = result.state;
     render();
-    $('#time-zone-dialog').close();
+    await closeTextDialog(timeZoneDialog);
   } catch (failure) {
     $('#time-zone-error').textContent = failure.message;
     $('#time-zone-error').hidden = false;
@@ -325,7 +363,7 @@ $('#groups').addEventListener('keydown', event => {
   if (target) command({ type: 'reorder', id: task.id, targetId: target.id });
 });
 window.deskcue.onState(value => { state = value; render(); }); window.deskcue.onError(error);
-window.deskcue.onNew(() => { if (!$('#editor').open) edit(); });
+window.deskcue.onNew(() => edit());
 for (const edge of ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw']) {
   const grip = document.createElement('div');
   grip.className = `desktop-resize resize-${edge}`;
